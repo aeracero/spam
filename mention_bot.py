@@ -22,7 +22,8 @@ from discord.ext import commands
 TOKEN = os.environ["DISCORD_TOKEN"]
 GUILD_ID = os.environ.get("GUILD_ID")
 
-SEND_INTERVAL = 1.0    # 送信間隔（秒）。チャンネルを順番に回りながら1秒に1回送る
+# 待ち時間なし。チャンネルごとに並行して送り、速度はDiscordのレート制限（discord.pyが自動処理）まで出す
+REFRESH_SECONDS = 30   # チャンネル一覧を取り直す間隔（新しいチャンネルにも自動で参戦）
 
 DEFAULT_MESSAGES = [
     "おーい",
@@ -55,23 +56,37 @@ def target_channels(guild: discord.Guild, target: discord.Member) -> list[discor
     return result
 
 
+async def channel_worker(guild: discord.Guild, ch: discord.TextChannel,
+                         target: discord.Member, text: str | None,
+                         mentions: discord.AllowedMentions) -> None:
+    """1チャンネル担当。待ち時間なしで送り続ける"""
+    while True:
+        body = text or random.choice(DEFAULT_MESSAGES)
+        try:
+            await ch.send(f"{target.mention} {body}", allowed_mentions=mentions)
+            s = sessions.get(guild.id)
+            if s:
+                s["count"] += 1
+        except (discord.Forbidden, discord.NotFound):
+            return  # 権限がない／消えたチャンネルは諦める
+        except discord.HTTPException:
+            await asyncio.sleep(1)  # 一時的なエラーは少し待って再挑戦
+
+
 async def ping_loop(guild: discord.Guild, target: discord.Member, text: str | None) -> None:
     mentions = discord.AllowedMentions(everyone=False, roles=False, users=[target])
+    workers: dict[int, asyncio.Task] = {}
     try:
         while True:  # /mention stop まで無限に続く
-            channels = target_channels(guild, target)
-            if not channels:
-                await asyncio.sleep(SEND_INTERVAL)
-                continue
-            for ch in channels:
-                body = text or random.choice(DEFAULT_MESSAGES)
-                try:
-                    await ch.send(f"{target.mention} {body}", allowed_mentions=mentions)
-                    sessions[guild.id]["count"] += 1
-                except discord.HTTPException:
-                    pass  # 送れないチャンネルは飛ばす
-                await asyncio.sleep(SEND_INTERVAL)
+            for ch in target_channels(guild, target):
+                t = workers.get(ch.id)
+                if t is None or t.done():
+                    workers[ch.id] = asyncio.create_task(
+                        channel_worker(guild, ch, target, text, mentions))
+            await asyncio.sleep(REFRESH_SECONDS)
     finally:
+        for t in workers.values():
+            t.cancel()
         sessions.pop(guild.id, None)
 
 
@@ -116,7 +131,7 @@ async def start(interaction: discord.Interaction, target: discord.Member | None 
                           "starter": interaction.user}
     await interaction.response.send_message(
         f"{intro}開始しました：{target.display_name} を {len(channels)} チャンネルで "
-        f"1秒に1回メンションし続けます。\n"
+        f"全力でメンションし続けます。\n"
         f"止めるときは `/mention stop`（本人も使えます）。")
 
 
